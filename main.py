@@ -102,7 +102,19 @@ generic "I'm broke" claim.
 """
 
 import os
+import re
 import sys
+import tempfile
+import unicodedata
+
+# Gate limits from the brief, named so the checks below cannot drift
+# from them silently if the line is ever re-drafted.
+MIN_CHARS = 1
+MAX_CHARS = 200
+# A priced culprit is what separates this line from a generic broke
+# joke (see the scoring notes above), so require at least one
+# dollar amount like $1,450 or $23.99 to survive any future edit.
+AMOUNT_PATTERN = re.compile(r"\$\d{1,3}(?:,\d{3})*(?:\.\d{2})?")
 
 LINE = (
     "I watched you be rich for exactly 41 minutes, until $1,450 rent, "
@@ -112,24 +124,91 @@ LINE = (
 
 
 def validate(line: str) -> bytes:
-    """Return the UTF-8 bytes for line, or raise ValueError if invalid."""
-    if not 1 <= len(line) <= 200:
-        raise ValueError(f"line must be 1-200 characters, got {len(line)}")
+    """Return the UTF-8 bytes for line, or raise ValueError if invalid.
+
+    Beyond the brief's gate (UTF-8, 1-200 chars, single line), this
+    rejects invisible damage a re-draft could introduce: tabs, double
+    spaces, and control/format characters that would render oddly or
+    break a strict single-line reader, plus a missing dollar amount.
+    """
+    if not MIN_CHARS <= len(line) <= MAX_CHARS:
+        raise ValueError(
+            f"line must be {MIN_CHARS}-{MAX_CHARS} characters, got {len(line)}"
+        )
     if "\n" in line or "\r" in line:
         raise ValueError("line must be a single line with no newline")
     if line != line.strip():
         raise ValueError("line must not have leading/trailing whitespace")
+    if "\t" in line or "  " in line:
+        raise ValueError("line must use single spaces only, no tabs")
+    bad = [c for c in line if unicodedata.category(c) in ("Cc", "Cf")]
+    if bad:
+        raise ValueError(f"line contains control/format characters: {bad!r}")
+    if not AMOUNT_PATTERN.search(line):
+        raise ValueError("line must name at least one dollar amount")
     return line.encode("utf-8")  # raises UnicodeEncodeError if not encodable
 
 
-def main() -> int:
+def write_atomically(out_path: str, data: bytes) -> None:
+    """Write data to out_path via a same-directory temp file + rename.
+
+    A reader (or a crash mid-write) then only ever sees either the old
+    file or the complete new one, never a truncated line. The temp
+    file lives in the target directory so os.replace stays on one
+    filesystem and is atomic.
+    """
+    parent = os.path.dirname(os.path.abspath(out_path))
+    os.makedirs(parent, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(dir=parent, prefix=".entry-", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)  # no trailing newline
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, out_path)
+    except BaseException:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+def self_test() -> int:
+    """Check validate() accepts LINE and rejects each gate violation.
+
+    Only run via --self-test; normal execution is unchanged. This
+    guards the strengthened validation above against regressions if
+    the line or the checks are edited again.
+    """
+    assert validate(LINE).decode("utf-8") == LINE
+    rejects = [
+        "",  # too short
+        "x" * (MAX_CHARS + 1) + " $1",  # too long
+        "two\nlines $1",  # not a single line
+        " leading space $1",
+        "double  space $1",
+        "tab\tseparated $1",
+        "zero-width\u200bspace $1",
+        "no priced culprit at all",
+    ]
+    for bad in rejects:
+        try:
+            validate(bad)
+        except ValueError:
+            continue
+        raise AssertionError(f"validate accepted invalid line: {bad!r}")
+    print(f"self-test ok: {len(LINE)} chars, {len(rejects)} rejects")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = sys.argv[1:] if argv is None else argv
+    if args == ["--self-test"]:
+        return self_test()
     data = validate(LINE)
     out_path = os.environ.get("ENTRY_OUTPUT", "/output/entry.txt")
-    parent = os.path.dirname(out_path)
-    if parent:
-        os.makedirs(parent, exist_ok=True)
-    with open(out_path, "wb") as fh:
-        fh.write(data)  # no trailing newline
+    write_atomically(out_path, data)
     return 0
 
 
